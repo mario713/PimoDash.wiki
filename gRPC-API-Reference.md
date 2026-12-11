@@ -45,6 +45,16 @@ grpcurl -plaintext -H "authorization: Bearer $TOKEN" raspberrypi.local:50051 pim
 | `CANCELLED`, `DEADLINE_EXCEEDED` | The client gave up. Drawing that had not finished is not applied. A refresh that was already queued still runs. |
 | `INTERNAL` | A bug or an unexpected system error. The reply only says `internal error`; the daemon's log has the cause. |
 
+## Conventions
+
+Field names below are the proto names. In JSON, as used by grpcurl, they are
+written in lowerCamelCase (`refresh_id` becomes `refreshId`), enum values are
+written by name (`"INK_RED"`), `bytes` are base64 strings, and 64-bit integers
+are strings. A field that is not set takes its default: `0`, `false`, an empty
+string, or the `_UNSPECIFIED` enum value; grpcurl leaves such fields out of
+its output, so black is printed as `{}`. "Required" means the request is
+rejected with `INVALID_ARGUMENT` when the field is missing.
+
 ## Concepts
 
 ### Canvas
@@ -101,153 +111,86 @@ call follows its replacement and returns the replacement's `refresh_id`. A
 failed refresh makes a waiting call fail with `UNAVAILABLE`. A refresh on the
 13.3" panel can take over a minute, so set client deadlines accordingly.
 
+## Common types
+
+### Point
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `x` | `int32` | Horizontal position in pixels, -32768 to 32767. |
+| `y` | `int32` | Vertical position in pixels, -32768 to 32767. |
+
+### Rect
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `x` | `int32` | Left edge, -32768 to 32767. |
+| `y` | `int32` | Top edge, -32768 to 32767. |
+| `width` | `uint32` | Width in pixels, 1 to 32767. |
+| `height` | `uint32` | Height in pixels, 1 to 32767. |
+
+### Rgb
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `red` | `uint32` | 0 to 255. |
+| `green` | `uint32` | 0 to 255. |
+| `blue` | `uint32` | 0 to 255. |
+
+### Paint
+
+Exactly one of:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ink` | `Ink` | One of the panel's inks. Pixels come out as exactly this ink. |
+| `rgb` | `Rgb` | Any colour, dithered between the inks at refresh time. |
+
+### Stroke
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `paint` | `Paint` | Required. |
+| `width` | `float` | Line width in pixels, above 0 and at most 1024, centred on the outline. |
+
+### RenderOptions
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `dither` | `Dither` | Dithering algorithm. Unset uses `display.dither`. |
+| `saturation` | `optional float` | 0 to 1. Unset uses `display.saturation`. |
+
+### Enums
+
+| Enum | Values |
+| --- | --- |
+| `Ink` | `INK_BLACK`, `INK_WHITE`, `INK_YELLOW`, `INK_RED`, `INK_BLUE`, `INK_GREEN`, `INK_ORANGE` (7-colour panels only) |
+| `Fit` | `FIT_CONTAIN` (default), `FIT_COVER`, `FIT_STRETCH`, `FIT_NONE` |
+| `Dither` | `DITHER_FLOYD_STEINBERG`, `DITHER_ATKINSON`, `DITHER_BAYER`, `DITHER_NONE` |
+| `Rotation` | `ROTATION_0`, `ROTATION_90`, `ROTATION_180`, `ROTATION_270` |
+| `Speed` | `SPEED_NORMAL` (default), `SPEED_MEDIUM`, `SPEED_FAST` |
+| `Button` | `BUTTON_A`, `BUTTON_B`, `BUTTON_C`, `BUTTON_D` |
+| `RefreshState` | `REFRESH_STATE_QUEUED`, `REFRESH_STATE_STARTED`, `REFRESH_STATE_COMPLETED`, `REFRESH_STATE_FAILED`, `REFRESH_STATE_SUPERSEDED` |
+
 ## DeviceService
 
-### GetDeviceInfo
-
-Returns what the daemon runs on and what it drives.
-
-| Part | Contents |
-| --- | --- |
-| `host` | Raspberry Pi model, revision code, SoC, serial number, memory, OS, kernel, architecture, hostname and, when the Pi reports it, the CPU temperature. |
-| `display` | Model key, name, controller, native resolution, the palette with the ideal (`nominal`) and real (`measured`) colour of every ink, how the board was detected, and the EEPROM fields when the EEPROM was read. |
-| `capabilities` | Whether the board has an LED, its buttons, whether partial refresh is supported, the supported refresh speeds and the inks the border accepts. |
-| `service` | Daemon version, commit, Go version and API version. |
-
-`detection_source` is `EEPROM` when the board identified itself, `CONFIG` when
-`display.model` decided, and `MOCK` when no hardware is driven.
+| RPC | Kind | Description |
+| --- | --- | --- |
+| [GetDeviceInfo](GetDeviceInfo) | unary | Returns what the daemon runs on and what it drives. |
 
 ## DisplayService
 
-### GetDisplayState
-
-Returns the orientation, the canvas size, the border ink, whether a refresh is
-running or waiting, and the id and end time of the last successful refresh.
-
-### Clear
-
-Fills the whole canvas with `paint`. Without a paint the canvas becomes white.
-
-### Draw
-
-Applies up to 1024 operations to the canvas, in order. The call is atomic: if
-any operation fails, the canvas is left exactly as it was.
-
-`antialias: false`, the default, draws hard edges, so shapes and text painted
-with an ink use only that ink. `antialias: true` smooths edges; the
-in-between colours are dithered at refresh time, which looks softer but adds
-speckles around text on a panel with few inks.
-
-| Operation | Fields |
-| --- | --- |
-| `rect` | `bounds`, and `fill`, `stroke` or both. `corner_radius` rounds the corners. |
-| `ellipse` | `bounds` of the ellipse, and `fill`, `stroke` or both. |
-| `line` | Two or more `points` joined into a polyline, and a `stroke`. |
-| `polygon` | Three or more `points`, closed automatically, and `fill`, `stroke` or both. |
-| `text` | See below. |
-| `image` | See below. |
-
-A `stroke` has a `paint` and a `width` in pixels, centred on the outline.
-
-Text:
-
-| Field | Meaning |
-| --- | --- |
-| `text` | The string. A line feed starts a new line. |
-| `position` | The anchor point. |
-| `font` | A built-in font (`REGULAR`, `BOLD`, `ITALIC`, `BOLD_ITALIC`, `MONO`, `MONO_BOLD`, the Go font family) or the id of an uploaded TrueType or OpenType font. Default: built-in regular. |
-| `size` | Font size in pixels. Required. |
-| `paint` | Text colour. Required. |
-| `horizontal_align` | Where the anchor sits horizontally: `LEFT` (default), `CENTER` or `RIGHT`. |
-| `vertical_align` | Where the anchor sits vertically in the block of lines: `TOP` (default), `MIDDLE` or `BOTTOM`. |
-| `max_width` | When above 0, lines are wrapped at word boundaries to this width in pixels. |
-| `line_spacing` | Multiplier of the font's line height. Default 1. |
-
-The size may be at most 2048. Text whose glyphs would cover more than
-67,108,864 pixels in one operation is rejected.
-
-Image:
-
-| Field | Meaning |
-| --- | --- |
-| `asset_id` or `data` | An uploaded image, or the image bytes inline. PNG, JPEG, GIF (first frame), BMP, TIFF, WebP and SVG are accepted. |
-| `dest` | The rectangle to place the image in. Default: the whole canvas. |
-| `fit` | `CONTAIN` (default) scales the image to fit inside `dest`, `COVER` fills `dest` and crops, `STRETCH` ignores the aspect ratio, `NONE` keeps the original size. The image is centred in `dest` and never drawn outside it. |
-
-Images larger than `display.max_image_pixels`, or with a side longer than
-32767 pixels, are rejected. Transparent parts of an image leave the canvas as
-it was.
-
-SVG images are drawn within fixed limits. One that goes beyond them is
-rejected with `INVALID_ARGUMENT`:
-
-- Text is not drawn. The `text`, `tspan` and `textPath` elements are left out,
-  so convert text to paths before sending the file.
-- The markup may weigh up to 8 MiB. Every element counts as at least 64 bytes,
-  and whatever `use` elements and style rules repeat counts each time it is
-  repeated.
-- `use` elements must not refer to each other in a circle.
-- A dash pattern may have up to 32 lengths, each from 0 to 262144.
-- One drawing may have up to 4,194,304 path segments, and may paint about 512
-  times the area it is drawn at. Gradients count for more than plain colours,
-  and whether a file is too complex can depend on the size it is drawn at.
-
-### Refresh
-
-Puts the canvas on the glass.
-
-| Field | Meaning |
-| --- | --- |
-| `region` | Refresh only this rectangle of the canvas. Spectra 6 panels only; other panels answer `FAILED_PRECONDITION`. The region must lie inside the canvas. The panel may refresh a slightly larger area, because its window is aligned to a few pixels. |
-| `speed` | `NORMAL` (default), `MEDIUM` or `FAST`. Faster refreshes are available on Spectra 6 panels and give weaker colours. |
-| `wait` | Return when the refresh has finished instead of when it is queued. |
-| `render` | Rendering options for this refresh. |
-
-### ShowImage
-
-Replaces the canvas with one image and refreshes the full panel, in one step.
-The canvas is filled with `background` (white by default), the image is placed
-on the whole canvas with `fit` (contain by default), and a refresh is queued
-with `speed`, `render` and `wait` as in `Refresh`. If the image cannot be
-loaded, the canvas is left as it was.
-
-### SetOrientation
-
-Sets the rotation and the mirroring of the canvas and returns the new canvas
-size. The rotation says how far the panel is turned clockwise from its native
-landscape position: 0, 90, 180 or 270 degrees. At 90 the top of the canvas is
-the edge that is on the left in the native position. `flip_horizontal` and
-`flip_vertical` mirror the canvas as the viewer sees it.
-
-Changing the orientation clears the canvas to white. The orientation at
-start-up comes from the configuration; a change made through the API lasts
-until the daemon restarts.
-
-### SetBorder
-
-Sets the ink of the panel's border. It takes effect with the next refresh.
-
-### GetPreview
-
-Returns a PNG of what a refresh would show now: the canvas in its own
-orientation, reduced to the panel's inks with the given rendering options. It
-does not touch the panel.
-
-### WatchDisplay
-
-Streams one event for every step of every refresh, from the moment of the
-call.
-
-| State | Extra fields |
-| --- | --- |
-| `QUEUED` | |
-| `STARTED` | |
-| `COMPLETED` | `duration` of the refresh |
-| `FAILED` | `error` text |
-| `SUPERSEDED` | `superseded_by`, the id of the replacing request |
-
-A client that does not read its events fast enough is disconnected with
-`RESOURCE_EXHAUSTED`.
+| RPC | Kind | Description |
+| --- | --- | --- |
+| [GetDisplayState](GetDisplayState) | unary | Returns the current orientation, canvas size and border, and the state of the refresh queue. |
+| [Clear](Clear) | unary | Fills the whole canvas. |
+| [Draw](Draw) | unary | Applies operations to the canvas, in order. |
+| [Refresh](Refresh) | unary | Puts the canvas on the glass. |
+| [ShowImage](ShowImage) | unary | Replaces the canvas with one image and refreshes the full panel, in one step. |
+| [SetOrientation](SetOrientation) | unary | Sets the rotation and mirroring of the canvas. |
+| [SetBorder](SetBorder) | unary | Sets the ink of the panel's border. |
+| [GetPreview](GetPreview) | unary | Returns what a refresh would show now: the canvas in its own orientation, reduced to the panel's inks. |
+| [WatchDisplay](WatchDisplay) | server stream | Streams one event for every step of every refresh, from the moment of the call. |
 
 ## AssetService
 
@@ -257,40 +200,30 @@ by id instead of sending the bytes every time. They survive restarts.
 An id is 1 to 64 characters from `a-z`, `0-9`, `.`, `_` and `-`, starting with
 a letter or digit.
 
-### UploadAsset
+`Asset`:
 
-A client stream. The first message carries the `header` with the id; every
-following message carries a `chunk` of the file. The daemon recognises images
-and fonts by their content, checks that the file can be decoded, and stores it.
-Uploading to an existing id replaces that asset. The response describes the
-stored asset: kind, media type, size, SHA-256 and creation time.
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `string` | Asset id. |
+| `kind` | `AssetKind` | `ASSET_KIND_IMAGE` or `ASSET_KIND_FONT`. |
+| `media_type` | `string` | Detected media type, for example `image/png`. |
+| `size_bytes` | `uint64` | File size. |
+| `sha256` | `string` | SHA-256 of the file, hex encoded. |
+| `created_at` | `Timestamp` | When it was stored. |
 
-### ListAssets
-
-Lists the stored assets ordered by id, optionally only those of one `kind`.
-
-### DeleteAsset
-
-Deletes an asset. An unknown id gives `NOT_FOUND`.
+| RPC | Kind | Description |
+| --- | --- | --- |
+| [UploadAsset](UploadAsset) | client stream | Stores an image or a font on the Pi under an id. |
+| [ListAssets](ListAssets) | unary | Lists the stored assets, optionally only images or only fonts. |
+| [DeleteAsset](DeleteAsset) | unary | Deletes a stored asset. |
 
 ## PeripheralService
 
-### SetLed
-
-Switches the board LED on or off and stops a running blink. Boards without an
-LED answer `FAILED_PRECONDITION`.
-
-### BlinkLed
-
-Starts blinking in the background and returns at once: `on_time` on, `off_time`
-off, `count` times, then the LED stays off. A `count` of 0 blinks until the
-next `SetLed` or `BlinkLed`. Both times are between 10 ms and 1 hour.
-
-### WatchButtons
-
-Streams a `PRESSED` and a `RELEASED` event for every press of the buttons A to
-D, from the moment of the call. A client that does not read its events fast
-enough is disconnected with `RESOURCE_EXHAUSTED`.
+| RPC | Kind | Description |
+| --- | --- | --- |
+| [SetLed](SetLed) | unary | Switches the board LED on or off and stops a running blink. |
+| [BlinkLed](BlinkLed) | unary | Starts blinking in the background and returns at once. |
+| [WatchButtons](WatchButtons) | server stream | Streams a press and a release event for every press of the buttons A to D, from the moment of the call. |
 
 ## Examples
 
